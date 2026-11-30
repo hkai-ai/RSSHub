@@ -6,6 +6,33 @@ import ofetch from '@/utils/ofetch';
 import { parseDate } from '@/utils/parse-date';
 import timezone from '@/utils/timezone';
 
+const PDF_PLACEHOLDER_PATTERN = /click on the press release link.*pdf|view the full pdf/i;
+
+export function extractSumidaArticleDetail(articleHtml: string, articleUrl: string, fallbackDescription: string): { link: string; description: string } {
+    const $article = load(articleHtml);
+    const $articleContent = $article('.newsContent');
+    const contentHtml = $articleContent.html()?.trim() || '';
+    const contentText = $articleContent.text().replaceAll(/\s+/g, ' ').trim();
+
+    if (!contentText || PDF_PLACEHOLDER_PATTERN.test(contentText)) {
+        const pdfHref = $article('a[href$=".pdf" i], a[href*=".pdf?" i]').first().attr('href')?.trim();
+        if (pdfHref) {
+            try {
+                const pdfUrl = new URL(pdfHref, articleUrl).href;
+                const desc = [contentHtml || fallbackDescription, `<p><a href="${pdfUrl}">Press Release (PDF)</a></p>`].filter(Boolean).join('');
+                return { link: pdfUrl, description: desc };
+            } catch {
+                // Fall back to original article URL
+            }
+        }
+    }
+
+    return {
+        link: articleUrl,
+        description: contentHtml || fallbackDescription,
+    };
+}
+
 export const route: Route = {
     path: '/news/:category?',
     name: 'News',
@@ -89,16 +116,15 @@ export const route: Route = {
                     const description = $content.find('p').first().text().trim();
 
                     return cache.tryGet(link, async () => {
-                        // Fetch full article content
+                        // Fetch full article content; redirect PDF-only notices to the direct press release PDF
+                        let finalLink = link;
                         let fullDescription = description;
                         if (link && relativeLink && !relativeLink.includes('viewall')) {
                             try {
                                 const articleResponse = await ofetch(link);
-                                const $article = load(articleResponse);
-                                const $articleContent = $article('.newsContent');
-
-                                // Get all content paragraphs
-                                fullDescription = $articleContent.html() || description;
+                                const detail = extractSumidaArticleDetail(articleResponse, link, description);
+                                finalLink = detail.link;
+                                fullDescription = detail.description;
                             } catch {
                                 fullDescription = description;
                             }
@@ -106,7 +132,8 @@ export const route: Route = {
 
                         return {
                             title,
-                            link,
+                            link: finalLink,
+                            guid: link,
                             description: fullDescription,
                             pubDate,
                             category: tags,

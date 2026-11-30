@@ -5,15 +5,18 @@ import { parseLawTechnologyToday } from './routes/americanbar/law-technology-tod
 import { parseBibiGptBlog } from './routes/bibigpt/blog';
 import { parseBioItWorldNews } from './routes/bio-itworld/news';
 import { parseCerebrasBlog } from './routes/cerebras/pure';
+import { formatCivitaiModelDescription } from './routes/civitai/models';
 import { parseCrossrefWorks } from './routes/crossref/journal';
 import { parseDigitalingArticles } from './routes/digitaling/articles';
 import { parseHi3dBlog } from './routes/hi3d/blog';
 import { parseLegalMosaicArticles } from './routes/legalmosaic/articles';
 import { parseLmsysBlog } from './routes/lmsys/blog';
+import { extractModelScopeDetailContent } from './routes/modelscope/learn';
 import { parseNavitasNewsRss } from './routes/navitassemi/news';
 import { parseNeotaLogicBlog } from './routes/neotalogic/blog';
 import { parseNovosnsArticle, parseNovosnsSitemap } from './routes/novosns/news';
-import { parsePubMedSummaries } from './routes/pubmed/search';
+import { parsePubMedAbstractsXml, parsePubMedSummaries } from './routes/pubmed/search';
+import { extractSumidaArticleDetail } from './routes/sumida/news';
 import { parseTiNewsRss } from './routes/ti/news';
 import { parseUntcNews } from './routes/unt-c/news';
 import { parseWoltersKluwerListing } from './routes/wolterskluwer/pure';
@@ -337,5 +340,89 @@ describe('Online source repair RSSHub routes', () => {
         const originals = parseOriginalWorks(xpcResp, '16448630');
         expect(originals).toHaveLength(1);
         expect(originals[0].title).toBe('Shotlab 原创');
+    });
+
+    it('extracts ModelScope Learn detail __detail_data__, formats Civitai model metadata, attaches PubMed efetch abstracts, and resolves Sumida PDF notices', () => {
+        const msDetailPayload = JSON.stringify({
+            Articles: [
+                {
+                    Id: 439292,
+                    Content: JSON.stringify(['root', {}, ['h1', { spacing: {} }, ['span', { 'data-type': 'text' }, '创作手记']], ['p', {}, '记录 8 座岛 51 关的完整开发与测试流程，提供可复用开源工程实践。']]),
+                    Desc: '短摘要',
+                },
+            ],
+        });
+        const msHtml = `<html><head><script>window.routerBase="/";window.__detail_data__=${JSON.stringify(msDetailPayload)};</script></head><body></body></html>`;
+        const msContent = extractModelScopeDetailContent(msHtml);
+        expect(msContent).toContain('<h1><span>创作手记</span></h1>');
+        expect(msContent).toContain('记录 8 座岛 51 关的完整开发与测试流程');
+        expect(msContent).not.toContain('<root');
+
+        const civitaiDesc = formatCivitaiModelDescription({
+            id: 3_069_256,
+            name: 'Mount lady (My hero academia)',
+            type: 'LORA',
+            description: null,
+            creator: { username: 'author_x' },
+            tags: ['anime', 'character'],
+            modelVersions: [
+                {
+                    name: 'v1.0',
+                    baseModel: 'Illustrious',
+                    description: '<p>Trained on 120 curated screenshots.</p>',
+                    trainedWords: ['Mountladyv123'],
+                    images: [{ url: 'https://image.civitai.com/width=450/sample.jpeg', width: 1024 }],
+                },
+            ],
+        });
+        expect(civitaiDesc).not.toContain('null');
+        expect(civitaiDesc).toContain('Base Model:</strong> Illustrious');
+        expect(civitaiDesc).toContain('Trigger Words:</strong> Mountladyv123');
+        expect(civitaiDesc).toContain('Trained on 120 curated screenshots.');
+        expect(civitaiDesc).toContain('<img src="https://image.civitai.com/width=1024/sample.jpeg">');
+
+        const pmXml = `
+            <PubmedArticleSet>
+                <PubmedArticle>
+                    <MedlineCitation>
+                        <PMID Version="1">43105986</PMID>
+                        <Article>
+                            <Abstract>
+                                <AbstractText Label="BACKGROUND">Clinical LLM prompts require reproducible evaluation.</AbstractText>
+                                <AbstractText Label="RESULTS">Structured prompting improved accuracy by 14%.</AbstractText>
+                            </Abstract>
+                        </Article>
+                    </MedlineCitation>
+                </PubmedArticle>
+            </PubmedArticleSet>
+        `;
+        const pmAbstracts = parsePubMedAbstractsXml(pmXml);
+        expect(pmAbstracts.get('43105986')).toContain('<strong>BACKGROUND:</strong> Clinical LLM prompts');
+        const pmItems = parsePubMedSummaries(
+            ['43105986'],
+            {
+                result: {
+                    '43105986': {
+                        uid: '43105986',
+                        title: 'Structured Prompting Benchmark.',
+                        sortpubdate: '2026/11/28 00:00',
+                        source: 'JAMA',
+                        authors: [{ name: 'Lin Y' }],
+                    },
+                },
+            },
+            pmAbstracts
+        );
+        expect(pmItems[0].description).toContain('Structured prompting improved accuracy by 14%.');
+
+        const sumidaHtml = `
+            <div class="newsItem">
+                <div class="newsHeader"><a href="downloads/261104_Notice_RevisionForecast_E.pdf">Press Release</a></div>
+                <div class="newsContent"><p>Please click on the press release link above to view the full pdf version of this item.</p></div>
+            </div>
+        `;
+        const sumidaDetail = extractSumidaArticleDetail(sumidaHtml, 'https://www.sumida.com/news/index.php?categoryId=4&newsId=1063', 'Fallback');
+        expect(sumidaDetail.link).toBe('https://www.sumida.com/news/downloads/261104_Notice_RevisionForecast_E.pdf');
+        expect(sumidaDetail.description).toContain('Press Release (PDF)');
     });
 });
