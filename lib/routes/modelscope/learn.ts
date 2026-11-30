@@ -1,4 +1,5 @@
 import type { Route } from '@/types';
+import cache from '@/utils/cache';
 import ofetch from '@/utils/ofetch';
 import { parseDate } from '@/utils/parse-date';
 
@@ -28,27 +29,114 @@ export const route: Route = {
 
 const uselessKey = new Set(['data-type', 'ind', 'jc', 'list', 'metadata', 'newcode', 'spacing', 'subtype', 'sz', 'szunit', 'uuid']);
 
-function render(item) {
+function render(item: unknown): string {
     if (typeof item === 'string') {
         return item;
     }
 
     if (Array.isArray(item)) {
-        const tag = item[0];
-        const attributes = item[1] || {};
+        const tag = String(item[0] ?? '');
+        const attributes = (item[1] && typeof item[1] === 'object' ? item[1] : {}) as Record<string, unknown>;
         const children = item.slice(2);
-
-        const attrs = Object.keys(attributes)
-            .filter((key) => !uselessKey.has(key))
-            .map((key) => `${key}="${attributes[key]}"`)
-            .join(' ');
-
         const child = children.map((element) => render(element)).join('');
 
-        return `<${tag} ${attrs}>${child}</${tag}>`;
+        if (!tag || tag === 'root') {
+            return child;
+        }
+
+        const attrs = Object.keys(attributes)
+            .filter((key) => !uselessKey.has(key) && attributes[key] !== undefined && attributes[key] !== null && typeof attributes[key] !== 'object')
+            .map((key) => `${key}="${String(attributes[key]).replaceAll('"', '&quot;')}"`)
+            .join(' ');
+
+        return attrs ? `<${tag} ${attrs}>${child}</${tag}>` : `<${tag}>${child}</${tag}>`;
     }
 
     return '';
+}
+
+function renderSerializedContent(rawContent?: string | null, rawCourseInfo?: string | null): string {
+    if (rawContent) {
+        try {
+            const rendered = render(JSON.parse(rawContent)).trim();
+            if (rendered) {
+                return rendered;
+            }
+        } catch {
+            // Fall through to CourseInfo / plain text fallback
+        }
+    }
+    if (rawCourseInfo) {
+        try {
+            const parsed = JSON.parse(rawCourseInfo);
+            if (Array.isArray(parsed)) {
+                const rendered = parsed
+                    .map((info: { Content?: string }) => (info?.Content ? render(JSON.parse(info.Content)) : ''))
+                    .filter(Boolean)
+                    .join('')
+                    .trim();
+                if (rendered) {
+                    return rendered;
+                }
+            }
+        } catch {
+            // Fall through
+        }
+    }
+    return '';
+}
+
+interface ModelScopeDetailArticle {
+    Content?: string | null;
+    CourseInfo?: string | null;
+    ContentMd?: string | null;
+    PlainContent?: string | null;
+    Desc?: string | null;
+}
+
+export function extractModelScopeDetailContent(html: string): string {
+    const match = html.match(/window\.__detail_data__\s*=\s*("(?:\\.|[^"\\])*")/);
+    if (!match?.[1]) {
+        return '';
+    }
+    try {
+        const innerJson = JSON.parse(match[1]);
+        const payload = (typeof innerJson === 'string' ? JSON.parse(innerJson) : innerJson) as {
+            Articles?: ModelScopeDetailArticle[];
+        };
+        const article = payload?.Articles?.[0];
+        if (!article) {
+            return '';
+        }
+        const rendered = renderSerializedContent(article.Content, article.CourseInfo);
+        if (rendered) {
+            return rendered;
+        }
+        const textFallback = (article.ContentMd || article.PlainContent || article.Desc || '').trim();
+        if (!textFallback) {
+            return '';
+        }
+        return textFallback
+            .split(/\n{2,}/)
+            .map((p) => p.trim())
+            .filter(Boolean)
+            .map((p) => `<p>${p}</p>`)
+            .join('');
+    } catch {
+        return '';
+    }
+}
+
+function parseJsonStringArray(raw?: string | null): string[] {
+    if (!raw) {
+        return [];
+    }
+    try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
+    } catch {
+        return [];
+    }
 }
 
 async function handler(ctx) {
@@ -67,21 +155,36 @@ async function handler(ctx) {
         },
     });
 
-    const items = data.Data.Articles.map((i) => ({
-        title: i.Title,
-        description:
-            (i.Content
-                ? render(JSON.parse(i.Content))
-                : JSON.parse(i.CourseInfo)
-                      .map((info) => info.Content && render(JSON.parse(info.Content)))
-                      .join('')) || i.Desc,
-        author: i.CreatedBy,
-        link: `${baseUrl}/learn/${i.Id}`,
-        pubDate: parseDate(i.GmtCreated, 'X'),
-        updated: parseDate(i.GmtModified, 'X'),
-        category: [...new Set([...JSON.parse(i.Domains), ...JSON.parse(i.Subjects)])],
-        image: i.ImageUrl,
-    }));
+    const articles = data?.Data?.Articles ?? [];
+    const items = await Promise.all(
+        articles.map(async (i) => {
+            const link = `${baseUrl}/learn/${i.Id}`;
+            let description = renderSerializedContent(i.Content, i.CourseInfo);
+
+            if (!description) {
+                description =
+                    (await cache.tryGet(`modelscope:learn:${i.Id}`, async () => {
+                        try {
+                            const detailHtml = await ofetch<string>(link, { responseType: 'text' });
+                            return extractModelScopeDetailContent(detailHtml);
+                        } catch {
+                            return '';
+                        }
+                    })) || '';
+            }
+
+            return {
+                title: i.Title,
+                description: description || i.Desc || '',
+                author: i.CreatedBy,
+                link,
+                pubDate: parseDate(i.GmtCreated, 'X'),
+                updated: parseDate(i.GmtModified, 'X'),
+                category: [...new Set([...parseJsonStringArray(i.Domains), ...parseJsonStringArray(i.Subjects)])],
+                image: i.ImageUrl,
+            };
+        })
+    );
 
     return {
         title: '研习社 · 魔搭社区',
